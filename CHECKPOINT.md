@@ -2,6 +2,14 @@
 
 Cập nhật: 26/11/2026 · Người cập nhật: Claude (Claude Code) · Chủ dự án: Kendy Huyền Học
 
+## Bản sửa FFmpeg 7 · 29/11/2026
+
+- Đã tái hiện lỗi `xfade` báo tốc độ `1/0` trên mã gốc với video tổng hợp có tốc độ khung hình thay đổi, chạy FFmpeg 7.1.5.
+- Bản sửa chuẩn hoá các đoạn trước khi chuyển cảnh. Đã xuất lại cùng video với chuyển cảnh mờ và kiểm tra khung hình đầu ra. Ca giả lập lỗi bộ lọc đã xuất được bằng nối thẳng và ghi cảnh báo.
+- Video có luồng âm thanh im lặng hoàn toàn vẫn đạt nếu các tiêu chí khác đều đạt. Báo cáo JSON ghi cảnh báo và giá trị đo là `null`.
+
+- Bộ kiểm thử trên FFmpeg 7.1.5: 44/45 đạt, gồm ca hồi quy video VFR mới. Ca intro/outro bị chặn trong môi trường kiểm thử vì Remotion không đọc được danh sách giao diện mạng.
+
 ## Trạng thái hiện tại
 | Mục | Giá trị |
 |---|---|
@@ -53,3 +61,21 @@ Ghi kết quả vào `HIEU_CHINH.md`. Chỉ khi Kendy duyệt mới: gộp vào 
 | 3 | Duyệt màu `kendy-tu-dong` và phụ đề tự đổi chỗ | Kendy | Chờ |
 | 4 | Lời thoại gốc + CTA của video thử | Kendy | Chờ |
 | 5 | Xác nhận cách viết thuật ngữ trong `tu-dien/` · nhạc nền có bản quyền | Kendy | Chưa có |
+
+## Gói 1 của lệnh dựng tự động · 29/11/2026
+
+- JSON có `kich_ban.co_san` và `loi_doc.giu_tieng_goc` dùng dòng thời gian theo số khung cho bước cắt. Đã kiểm tra VFR ba đoạn, nối thẳng dự phòng, dịch mốc phụ đề và lưu trạng thái khi chạy lại.
+- Video thật `1000037183.mp4`: 7 đoạn, 6 chuyển cảnh, 1210 khung sau cắt. Đã xuất MP4 1080×1920 và qua kiểm tra giải mã, đo −14,73 LUFS sau hiệu chỉnh. Dùng lời mẫu của kho, phụ đề ước lượng chỉ tạo bản nháp. Cần kịch bản đúng video và mốc lời để nghiệm thu phụ đề thật.
+- Kiểm chứng trên FFmpeg 7.1.5. Chưa chạy gói này trên FFmpeg 6.1 hoặc nghiệm thu intro/outro trong môi trường hiện tại.
+
+## Đợt 1 – xác nhận timeline của cat-lang
+
+- Timeline schema 2 và thuật toán cắt 3. Đã khóa ánh xạ sự kiện theo nguồn, điểm nối và khung đầu ra. Phụ đề dùng timeline xác nhận sau dựng.
+- FFmpeg 7.1.5: 10 ca Đợt 1 đạt. Toàn bộ hồi quy: 54 đạt, 1 bỏ qua. Ca motion chạy riêng bị chặn ở Node `uv_interface_addresses` dù Chromium Headless chạy được. Không có FFmpeg 6.1 trong môi trường.
+- Chạy trực tiếp `cat-lang` trên `1000037183.mp4`: 7 đoạn, 6 chuyển cảnh mờ, 1210/1210 khung, chênh thời lượng hình–tiếng 0,33 ms.
+
+## Trạng thái chốt Gói 1
+
+- Đã bổ sung đặc tả vận hành ba chế độ trong HIEU_CHINH.md. Chế độ 1 là luồng CLI hiện hành. Giao diện ba nút và chế độ 2–3 là đặc tả cho đợt sau.
+- Báo cáo `nghiem-thu-chot.kiem-tra.json` trong kho là bản tóm tắt đã bỏ đường dẫn làm việc. Phép thử MP4 đạt, `phu_de_ghep=false`. Nghiệm thu phụ đề chính thức chờ kịch bản đúng và mốc lời tin cậy của clip.
+- FFmpeg hệ thống là 7.1.5. Bản đi kèm Remotion là n7.1 và không có bộ FFmpeg/FFprobe 6.1 khả dụng. Chưa kết luận tương thích 6.1.

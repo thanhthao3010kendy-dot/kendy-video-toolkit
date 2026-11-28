@@ -148,6 +148,17 @@ class TestTichHopMoRong(unittest.TestCase):
         rep = json.loads(out.with_suffix(".cat-lang.json").read_text("utf-8"))
         self.assertEqual(len(rep["chuyen_mo_giay"]), 1)
 
+    def test_cat_lang_chuyen_mo_video_vfr(self):
+        src = self.d / "vfr.mp4"
+        out = self.d / "cut_vfr.mp4"
+        ff("-i", str(self.src), "-vf", "scale=192:108,select='if(lt(t,3),1,not(mod(n,2)))'",
+           "-fps_mode", "vfr", "-c:v", "libx264", "-c:a", "copy", str(src))
+        self.assertEqual(kvt.main(["cat-lang", str(src), "-o", str(out), "--chuyen-mo", "0.2",
+                                   "--che-do", "am-luong", "--nguong", "-40", "--khong-giu-dong-tac"]), 0)
+        report = json.loads(out.with_suffix(".cat-lang.json").read_text("utf-8"))
+        self.assertEqual(len(report["chuyen_mo_giay"]), 1)
+        self.assertNotIn("canh_bao", report)
+
     def test_cat_lang_tep_am_thanh(self):
         wav = self.d / "a.wav"
         ff("-i", str(self.src), "-vn", str(wav))

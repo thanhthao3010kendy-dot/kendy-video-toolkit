@@ -1,0 +1,27 @@
+{
+  "tep": "nghiem-thu-chot.mp4",
+  "dung_luong_MB": 91.7,
+  "thoi_luong_giay": 40.33,
+  "rong": 1080,
+  "cao": 1920,
+  "khung_hinh_giay": 30.0,
+  "ma_hoa": "h264",
+  "profile": "Main",
+  "pix_fmt": "yuv420p",
+  "am_luong_LUFS": -14.73,
+  "dinh_dB": -0.76,
+  "tan_so_mau": 48000,
+  "dat": true,
+  "van_de": [],
+  "timeline_json": null,
+  "canh_bao_dung": [
+    "Phụ đề ước lượng được lưu bản nháp và chưa ghép.",
+    "Đã hiệu chỉnh âm lượng một lượt và đo lại sau mã hóa."
+  ],
+  "kich_ban": "vi-du/loi-thoai-mau.txt",
+  "phu_de_ghep": false,
+  "ffmpeg": "7.1.5",
+  "phu_de_chinh_thuc": "cho_kich_ban_va_moc_tin_cay",
+  "trang_thai_nghiem_thu": "mp4_dat_phu_de_chua_nghiem_thu",
+  "ghi_chu": "Bản tóm tắt phép thử video thật. Tệp video và dữ liệu làm việc được giữ ngoài Git."
+}

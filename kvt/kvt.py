@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -82,7 +83,9 @@ def run(cmd: list[str], *, capture: bool = False, quiet: bool = True) -> subproc
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if proc.returncode != 0:
         tail = "\n".join((proc.stderr or "").strip().splitlines()[-30:])
-        raise KvtError(f"Lệnh thất bại ({cmd[0]}):\n{tail}")
+        error = KvtError(f"Lệnh thất bại ({cmd[0]}):\n{tail}")
+        error.stderr = proc.stderr
+        raise error
     return proc
 
 
@@ -354,47 +357,135 @@ def cmd_cat_lang(a: argparse.Namespace) -> dict:
         for i in range(1, len(segs)):
             d = min(xf, (segs[i - 1].end - segs[i - 1].start) / 3, (segs[i].end - segs[i].start) / 3)
             joins.append(max(1, int(d * fps)) / fps)
-    parts = []
-    for i, s in enumerate(segs):
-        d = s.end - s.start
-        if has_video:
-            parts.append(f"[0:v]trim=start={s.start:.6f}:end={s.end:.6f},setpts=PTS-STARTPTS,settb=AVTB[v{i}]")
-        afx = "" if joins else f",afade=t=in:d={fade:.3f},afade=t=out:st={max(0.0, d - fade):.6f}:d={fade:.3f}"
-        parts.append(f"[0:a]atrim=start={s.start:.6f}:end={s.end:.6f},asetpts=PTS-STARTPTS{afx}[a{i}]")
-    if joins:
-        vl, al, length = "v0", "a0", segs[0].end - segs[0].start
-        for i in range(1, len(segs)):
-            d = joins[i - 1]
+
+    import chuyen_canh
+    import timeline
+
+    confirmed = None
+    exact = has_video and getattr(a, "timeline", Path(a.output).suffix.lower() in {".mp4", ".mov"})
+    if exact:
+
+        rate = Fraction(fps).limit_denominator(100000)
+        if getattr(a, "transcript", None):
+            words = json.loads(Path(a.transcript).read_text("utf-8"))
+
+    def render(overlaps: list[float], destination: str, plan=None) -> None:
+        parts = []
+        for i, s in enumerate(segs):
+            if plan:
+                parts.extend(chuyen_canh.segment_filters(i, plan["doan"][i], rate, not overlaps))
+                continue
+            d = s.end - s.start
             if has_video:
-                parts.append(f"[{vl}][v{i}]xfade=transition=fade:duration={d:.6f}:offset={length - d:.6f}[vx{i}]")
-                vl = f"vx{i}"
-            parts.append(f"[{al}][a{i}]acrossfade=d={d:.6f}:c1=tri:c2=tri[ax{i}]")
-            al = f"ax{i}"
-            length += (segs[i].end - segs[i].start) - d
-        if has_video:
-            parts.append(f"[{vl}]null[vo]")
-        parts.append(f"[{al}]anull[ao]")
-        report["chuyen_mo_giay"] = joins
+                normalization = f",fps={fps:.6f},format=yuv420p" if overlaps else ""
+                parts.append(f"[0:v]trim=start={s.start:.6f}:end={s.end:.6f},"
+                             f"setpts=PTS-STARTPTS{normalization},settb=AVTB[v{i}]")
+            afx = "" if overlaps else f",afade=t=in:d={fade:.3f},afade=t=out:st={max(0.0, d - fade):.6f}:d={fade:.3f}"
+            parts.append(f"[0:a]atrim=start={s.start:.6f}:end={s.end:.6f},asetpts=PTS-STARTPTS{afx}[a{i}]")
+        if overlaps:
+            vl, al, length = "v0", "a0", segs[0].end - segs[0].start
+            for i in range(1, len(segs)):
+                d = overlaps[i - 1]
+                offset = float(plan["diem_noi"][i - 1]["bat_dau_khung"] / rate) if plan else length - d
+                if has_video:
+                    parts.append(f"[{vl}][v{i}]xfade=transition=fade:duration={d:.6f}:offset={offset:.6f}[vx{i}]")
+                    vl = f"vx{i}"
+                audio_overlap = f"d={d:.6f}"
+                if plan:
+                    first = plan["diem_noi"][i - 1]["bat_dau_khung"]
+                    last = first + plan["diem_noi"][i - 1]["chong_khung"]
+                    audio_overlap = f"ns={timeline.frame_time(last, rate, 48000) - timeline.frame_time(first, rate, 48000)}"
+                parts.append(f"[{al}][a{i}]acrossfade={audio_overlap}:c1=tri:c2=tri[ax{i}]")
+                al = f"ax{i}"
+                length += (segs[i].end - segs[i].start) - d
+            if has_video:
+                parts.append(f"[{vl}]null[vo]")
+            parts.append(f"[{al}]anull[ao]")
+        else:
+            labels = "".join((f"[v{i}]" if has_video else "") + f"[a{i}]" for i in range(len(segs)))
+            parts.append(labels + f"concat=n={len(segs)}:v={1 if has_video else 0}:a=1" +
+                         ("[vo][ao]" if has_video else "[ao]"))
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
+            fh.write(";\n".join(parts))
+            script = fh.name
+        try:
+            cmd = ffmpeg_base() + ["-i", a.input, "-filter_complex_script", script]
+            if has_video:
+                # bản trung gian chất lượng rất cao để không mất nét qua các bước sau
+                cmd += ["-map", "[vo]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "12",
+                        "-pix_fmt", "yuv420p", "-fps_mode", "cfr", "-r", str(rate) if plan else f"{fps:.6f}"]
+            cmd += ["-map", "[ao]", "-c:a", "pcm_s16le" if a.output.endswith((".mov", ".mkv", ".wav")) else "aac",
+                    "-b:a", "320k", "-ar", "48000", destination]
+            run(cmd)
+        finally:
+            os.unlink(script)
+
+    def render_with_fallback(destination):
+        nonlocal joins, confirmed
+        requested_fade = bool(joins)
+        if exact:
+            overlap_frames = [round(d * rate) for d in joins] if joins else [0] * (len(segs) - 1)
+            confirmed = timeline.plan(segs, rate, overlap_frames)
+            padded_overlaps = [0, *overlap_frames, 0]
+            if any(padded_overlaps[i] + padded_overlaps[i + 1] >= item["so_khung_chuan"]
+                   for i, item in enumerate(confirmed["doan"])) and joins:
+                reason = "Đoạn quá ngắn để chồng hình, dùng nối thẳng."
+                joins = []
+                confirmed = timeline.plan(segs, rate, [0] * (len(segs) - 1), reason)
+                report["canh_bao"] = [reason]
+        try:
+            render(joins, destination, confirmed)
+        except KvtError as exc:
+            stderr = getattr(exc, "stderr", str(exc))
+            if not (has_video and joins and chuyen_canh.is_xfade_error(stderr)):
+                raise
+            joins = []
+            if exact:
+                confirmed = timeline.plan(segs, rate, [0] * (len(segs) - 1), str(exc))
+            render(joins, destination, confirmed)
+            warning = "Chuyển cảnh mờ lỗi, đã thử lại bằng nối thẳng."
+            log(warning)
+            report["canh_bao"] = [warning]
+        if exact:
+            for join in confirmed["diem_noi"]:
+                join["yeu_cau"] = "fade" if requested_fade else "noi_thang"
+
+    if exact:
+        output = Path(a.output)
+        with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+            candidate = str(Path(temp) / output.name)
+            render_with_fallback(candidate)
+            measured = run([need("ffprobe"), "-v", "error", "-count_frames", "-select_streams", "v:0",
+                            "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", candidate])
+            info_out = probe(candidate)
+            try:
+                if measured.stderr.strip():
+                    raise ValueError(measured.stderr.strip())
+                frames = int(measured.stdout.strip())
+                video_duration = float(stream(info_out, "video")["duration"])
+                audio_duration = float(stream(info_out, "audio")["duration"])
+                confirmed = chuyen_canh.verify(confirmed, frames, video_duration, audio_duration)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise KvtError(f"Không bàn giao video/timeline {output.name}: {exc}") from exc
+            timeline_path = output.with_suffix(".timeline.json")
+            prepared_timeline = Path(temp) / timeline_path.name
+            prepared_timeline.write_text(json.dumps(confirmed, ensure_ascii=False, indent=2), "utf-8")
+            if words is not None:
+                wpath = output.with_suffix(".remap.words.json")
+                prepared_words = Path(temp) / wpath.name
+                prepared_words.write_text(json.dumps(timeline.remap_words(words, confirmed), ensure_ascii=False, indent=1),
+                                          "utf-8")
+                os.replace(prepared_words, wpath)
+                report["tu_json"] = str(wpath)
+            os.replace(candidate, output)
+            os.replace(prepared_timeline, timeline_path)
+            report["timeline_json"] = str(timeline_path)
     else:
-        labels = "".join((f"[v{i}]" if has_video else "") + f"[a{i}]" for i in range(len(segs)))
-        parts.append(labels + f"concat=n={len(segs)}:v={1 if has_video else 0}:a=1" +
-                     ("[vo][ao]" if has_video else "[ao]"))
-    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
-        fh.write(";\n".join(parts))
-        script = fh.name
-    try:
-        cmd = ffmpeg_base() + ["-i", a.input, "-filter_complex_script", script]
-        if has_video:
-            # bản trung gian chất lượng rất cao để không mất nét qua các bước sau
-            cmd += ["-map", "[vo]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "12",
-                    "-pix_fmt", "yuv420p", "-fps_mode", "cfr", "-r", f"{fps:.6f}"]
-        cmd += ["-map", "[ao]", "-c:a", "pcm_s16le" if a.output.endswith((".mov", ".mkv", ".wav")) else "aac",
-                "-b:a", "320k", "-ar", "48000", a.output]
-        run(cmd)
-    finally:
-        os.unlink(script)
+        render_with_fallback(a.output)
+    if joins:
+        report["chuyen_mo_giay"] = joins
     Path(a.output).with_suffix(".cat-lang.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), "utf-8")
-    if words is not None:  # lời đã nhận dạng → chuyển sang dòng thời gian mới, khỏi nhận dạng lại
+    if words is not None and not exact:  # luồng cũ giữ tên và cấu trúc tệp lời
         wpath = Path(a.output).with_suffix(".words.json")
         wpath.write_text(json.dumps(remap_words(words, segs, joins), ensure_ascii=False, indent=1), "utf-8")
         report["tu_json"] = str(wpath)
@@ -731,6 +822,12 @@ def cmd_phu_de(a: argparse.Namespace) -> dict:
         nguon = "loi-goc-khop-whisper"
     (out_dir / f"{stem}.words.json").write_text(json.dumps(segs, ensure_ascii=False, indent=1), "utf-8")
     chunks = chunk_words(segs, a.ky_tu_toi_da, a.giay_toi_da)
+    if getattr(a, "timeline_confirmed", False):
+        total = duration_of(probe(a.input))
+        for index, chunk in enumerate(chunks):
+            limit = chunks[index + 1]["s"] if index + 1 < len(chunks) else total
+            chunk["e"] = min(chunk["e"], limit)
+        chunks = [chunk for chunk in chunks if chunk["s"] < chunk["e"]]
     write_srt(chunks, out_dir / f"{stem}.srt")
     # mốc ước lượng → tắt tô màu từng từ (tránh tô lệch lời)
     write_ass(chunks, out_dir / f"{stem}.ass", a.kieu, karaoke=not a.khong_nhan_tu and nguon not in ("srt", "loi-goc-uoc-luong"))
@@ -1402,6 +1499,7 @@ def cmd_kiem_tra(a: argparse.Namespace) -> dict:
     res: dict = {"tep": a.input, "dung_luong_MB": round(int(info["format"]["size"]) / 1e6, 1),
                  "thoi_luong_giay": round(duration_of(info), 2)}
     problems = []
+    warnings = []
     if v:
         w, h = display_size(v)
         res.update({"rong": w, "cao": h, "khung_hinh_giay": round(fps_of(info), 3), "ma_hoa": v["codec_name"],
@@ -1414,16 +1512,23 @@ def cmd_kiem_tra(a: argparse.Namespace) -> dict:
         problems.append("không có hình")
     if au:
         meas = loudnorm_measure(a.input, "anull", -14, -1.5, 11)
-        res.update({"am_luong_LUFS": float(meas["input_i"]), "dinh_dB": float(meas["input_tp"]),
+        loudness = float(meas["input_i"])
+        peak = float(meas["input_tp"])
+        res.update({"am_luong_LUFS": loudness if math.isfinite(loudness) else None,
+                    "dinh_dB": peak if math.isfinite(peak) else None,
                     "tan_so_mau": int(au["sample_rate"])})
-        if abs(float(meas["input_i"]) - a.lufs) > 1.5:
+        if peak == -math.inf:
+            warnings.append("Âm thanh im lặng hoàn toàn (−Infinity LUFS).")
+        elif abs(loudness - a.lufs) > 1.5:
             problems.append(f"âm lượng {meas['input_i']} LUFS lệch mục tiêu {a.lufs}")
-        if float(meas["input_tp"]) > -0.5:
+        if peak > -0.5:
             problems.append("đỉnh âm thanh quá cao, có thể rè")
     else:
         problems.append("không có âm thanh")
     res["dat"] = not problems
     res["van_de"] = problems
+    if warnings:
+        res["canh_bao"] = warnings
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return res
 
@@ -1703,14 +1808,24 @@ def cmd_dung(a: argparse.Namespace) -> dict:
 
     Chạy lại cùng lệnh: công đoạn đã xong (cùng đầu vào, cùng tham số) được bỏ qua. Kết hợp --gioi-han-giay
     để mỗi lượt chạy ngắn (môi trường giới hạn thời gian như ChatGPT): hết giờ thì dừng an toàn, mã thoát 3."""
-    import hashlib
+    import pipeline
+
     cfg_path = Path(a.cau_hinh).resolve()
     cfg = load_config(cfg_path)
+    import kich_ban
+    confirmed_cut = kich_ban.configure(cfg)
     base = cfg_path.parent
 
     def path(v):
         return str((base / v).resolve()) if isinstance(v, str) and v else None
 
+    if confirmed_cut and path(cfg.get("video")) == path(cfg.get("ket_qua", "ket-qua.mp4")):
+        raise KvtError("Tệp kết quả phải khác video nguồn.")
+    if confirmed_cut and not Path(path(cfg["loi_goc"])).is_file():
+        raise KvtError("Không tìm thấy tệp kịch bản.")
+    source_words = path((cfg.get("kich_ban") or {}).get("transcript_json")) if confirmed_cut else None
+    if source_words and not cfg.get("cat_lang", True):
+        raise KvtError("transcript_json theo nguồn yêu cầu bật cat_lang.")
     work = base / cfg.get("thu_muc_tam", "lam-viec")
     work.mkdir(parents=True, exist_ok=True)
     cl = cfg.get("cat_lang_tham_so", {})
@@ -1721,26 +1836,20 @@ def cmd_dung(a: argparse.Namespace) -> dict:
     state_f = work / "trang-thai.json"
     state = json.loads(state_f.read_text("utf-8")) if state_f.is_file() else {}
 
-    def fingerprint(parts) -> str:
-        items = []
-        for v in parts:
-            items.append(json.dumps(v, ensure_ascii=False, sort_keys=True, default=str))
-            if isinstance(v, str) and Path(v).is_file():
-                st = Path(v).stat()
-                items.append(f"{st.st_size}:{int(st.st_mtime)}")
-        return hashlib.sha1("|".join(items).encode()).hexdigest()[:16]
-
     def stage(name: str, outs: list[str], key_parts: list, fn):
-        key = fingerprint(key_parts)
+        key = pipeline.fingerprint(key_parts)
         st = state.get(name)
         if st and st.get("khoa") == key and all(Path(o).is_file() for o in outs):
             log(f"[{name}] đã xong từ lượt trước – bỏ qua")
             return st.get("ket_qua")
         check_deadline(name)
+        if st:
+            del state[name]
+            pipeline.save_state(state_f, state)
         log(f"[{name}] bắt đầu")
         res = fn()
         state[name] = {"khoa": key, "ra": outs, "ket_qua": res if isinstance(res, (dict, str, list, type(None))) else None}
-        state_f.write_text(json.dumps(state, ensure_ascii=False, indent=1, default=str), "utf-8")
+        pipeline.save_state(state_f, state)
         return res
 
     cut_args = dict(che_do=cl.get("che_do", "auto"), nguong=cl.get("nguong", "auto"),
@@ -1752,10 +1861,20 @@ def cmd_dung(a: argparse.Namespace) -> dict:
         cut_args["che_do"] = "am-luong"   # không có Whisper → cắt theo âm lượng (+ giữ động tác)
 
     def cut(src: str, out: str, name: str) -> dict:
-        return stage(name, [out], [src, cut_args], lambda: cmd_cat_lang(argparse.Namespace(
-            input=src, output=out, **cut_args))) or {}
+        import timeline
+
+        outputs = [out]
+        keys = [src, cut_args, timeline.ALGORITHM_VERSION]
+        if confirmed_cut:
+            outputs.append(str(Path(out).with_suffix(".timeline.json")))
+            if source_words or cut_args["che_do"] == "loi-noi":
+                outputs.append(str(Path(out).with_suffix(".remap.words.json")))
+            keys.extend([source_words, run([need("ffmpeg"), "-version"]).stdout.splitlines()[0]])
+        return stage(name, outputs, keys, lambda: cmd_cat_lang(argparse.Namespace(
+            input=src, output=out, timeline=confirmed_cut, transcript=source_words, **cut_args))) or {}
 
     words_json = None
+    cut_report = {}
     # 1) nguồn: cảnh (ảnh/video) + lồng tiếng, hoặc một video
     if cfg.get("canh"):
         if voice and do_cut:
@@ -1798,11 +1917,13 @@ def cmd_dung(a: argparse.Namespace) -> dict:
     if do_cut:
         out_cut = str(work / "03-cat-lang.mp4")
         rep = cut(src, out_cut, "cat-lang")
+        cut_report = rep
         words_json = rep.get("tu_json")
         src = out_cut
 
     # 2) phụ đề: Whisper → (lời gốc nếu có); không có Whisper → lời gốc ước lượng; có sẵn SRT/ASS → dùng luôn
     sub = path(cfg.get("phu_de_sua"))
+    warnings = list(cut_report.get("canh_bao", []))
     lv = pd.get("linh_vuc") or []
     if isinstance(lv, str):
         lv = [lv]
@@ -1812,9 +1933,9 @@ def cmd_dung(a: argparse.Namespace) -> dict:
             stem = work / Path(src).stem
             sub = str(stem) + ".ass"
             s0 = src
-            res_pd = stage("phu-de", [sub], [s0, pd, loi_goc, words_json], lambda: cmd_phu_de(argparse.Namespace(
+            res_pd = stage("phu-de", [sub], [s0, pd, loi_goc, words_json, cut_report.get("timeline_json")], lambda: cmd_phu_de(argparse.Namespace(
                 input=s0, thu_muc=str(work), mo_hinh=pd.get("mo_hinh", "turbo"), tu_json=words_json,
-                loi_goc=loi_goc, srt=None, ngon_ngu=pd.get("ngon_ngu", "vi"), goi_y=pd.get("goi_y"),
+                loi_goc=loi_goc, srt=None, timeline_confirmed=bool(cut_report.get("timeline_json")), ngon_ngu=pd.get("ngon_ngu", "vi"), goi_y=pd.get("goi_y"),
                 khong_goi_y=False, linh_vuc=",".join(lv), ky_tu_toi_da=pd.get("ky_tu_toi_da", 30),
                 giay_toi_da=pd.get("giay_toi_da", 3.2), kieu=pd.get("kieu", "tarot"),
                 khong_nhan_tu=not pd.get("nhan_tu", True)))) or {}
@@ -1822,6 +1943,7 @@ def cmd_dung(a: argparse.Namespace) -> dict:
                 # mốc ước lượng có thể lệch lời → KHÔNG ghép vào video, chỉ để bản nháp cho Kendy xem / sửa
                 log(f"Phụ đề từ lời gốc chỉ có mốc ƯỚC LƯỢNG → KHÔNG ghép vào video. Bản nháp: {stem}.srt. "
                     "Sửa mốc rồi đưa vào \"phu_de_sua\", hoặc đặt \"phu_de_uoc_luong_cho_phep\": true nếu chấp nhận.")
+                warnings.append("Phụ đề ước lượng được lưu bản nháp và chưa ghép.")
                 sub = None
         else:
             log("CẢNH BÁO: không có Whisper và không có lời gốc / phụ đề có sẵn → video xuất KHÔNG có phụ đề. "
@@ -1872,7 +1994,49 @@ def cmd_dung(a: argparse.Namespace) -> dict:
         lufs=cfg.get("lufs", -14), khong_lam_sach=not cfg.get("lam_sach_giong", True), intro=clip("intro"),
         outro=clip("outro"), chuyen_canh=cfg.get("chuyen_canh", 0.4), crf=x.get("crf", 18),
         preset=x.get("preset", "slow"), chia_doan=x.get("chia_doan", 0))
-    return stage("xuat", [out_final], [vars(xa)], lambda: cmd_xuat(xa))
+    if not confirmed_cut:
+        return stage("xuat", [out_final], [vars(xa)], lambda: cmd_xuat(xa))
+
+    import am_thanh
+    import chat_luong
+    target = Path(out_final)
+    if target.suffix.lower() != ".mp4":
+        raise KvtError("Luồng kịch bản cần ket_qua có đuôi .mp4.")
+    report_path = chat_luong.report_path(target)
+
+    def export():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
+            candidate = Path(temporary) / target.name
+            quality = cmd_xuat(argparse.Namespace(**{**vars(xa), "output": str(candidate)}))
+            delivery_warnings = list(warnings)
+            if am_thanh.needs_correction(quality, xa.lufs):
+                corrected = Path(temporary) / "da-hieu-chinh" / candidate.name
+                corrected.parent.mkdir()
+                video = stream(probe(candidate), "video")
+                am_thanh.correct_delivery(run, ffmpeg_base, candidate, corrected, xa.lufs,
+                                          float(video["duration"]))
+                os.replace(corrected, candidate)
+                quality = cmd_kiem_tra(argparse.Namespace(input=str(candidate), lufs=xa.lufs))
+                delivery_warnings.append("Đã hiệu chỉnh âm lượng một lượt và đo lại sau mã hóa.")
+            chat_luong.decode_video(run, ffmpeg_base, candidate)
+            quality.update(tep=str(target), timeline_json=cut_report.get("timeline_json"),
+                           canh_bao_dung=delivery_warnings,
+                           kich_ban=loi_goc, phu_de_ghep=bool(sub))
+            if not quality["dat"]:
+                report_path.write_text(json.dumps(quality, ensure_ascii=False, indent=2), "utf-8")
+                raise KvtError(f"Tệp xuất chưa đạt, xem {report_path}.")
+            prepared_report = Path(temporary) / report_path.name
+            prepared_report.write_text(json.dumps(quality, ensure_ascii=False, indent=2), "utf-8")
+            os.replace(candidate, target)
+            os.replace(prepared_report, report_path)
+            layout = candidate.with_suffix(".bo-cuc.json")
+            if layout.is_file():
+                os.replace(layout, target.with_suffix(".bo-cuc.json"))
+        return quality
+
+    return stage("xuat", [out_final, str(report_path)],
+                 [vars(xa), src, sub, xa.nhac, xa.intro, xa.outro, loi_goc, cut_report.get("timeline_json"), 3], export)
 
 
 # ---------------------------------------------------------------- CLI
