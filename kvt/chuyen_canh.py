@@ -1,14 +1,67 @@
 """Filters and output verification for frame-counted cuts."""
 from fractions import Fraction
+import json
 import math
+import os
 import re
 
-from timeline import frame_time
+from timeline import VERSION, frame_time, validate_subtitle_marks
+
+
+_FILTER = re.compile(r"^\[Parsed_xfade(?:_\d+)?(?: @ [^\]]+)?\]", re.IGNORECASE)
+_MISSING = re.compile(r"\bNo such filter:\s*['\"]xfade['\"]", re.IGNORECASE)
+_CAUSE = re.compile(
+    r"\b1/0\b|division by zero|invalid transition|"
+    r"(?:timebases?|frame rates?|fps).*(?:match|invalid|different|constant|mismatch)|"
+    r"constant frame rate|common timebase",
+    re.IGNORECASE,
+)
+_ERROR = re.compile(r"\b(?:error|failed|invalid)\b", re.IGNORECASE)
+
+
+def match_xfade_error_line(stderr):
+    generic = None
+    for raw_line in stderr.splitlines():
+        line = raw_line.strip()
+        if _FILTER.match(line):
+            if _CAUSE.search(line):
+                return line
+            if generic is None and _ERROR.search(line):
+                generic = line
+        elif generic is None and _MISSING.search(line):
+            generic = line
+    return generic
 
 
 def is_xfade_error(stderr):
-    return bool(re.search(r"\[Parsed_xfade(?:_\d+)?(?: @ [^\]]+)?\]", stderr)
-                or "No such filter: 'xfade'" in stderr)
+    return match_xfade_error_line(stderr) is not None
+
+
+def publish_render(video, timeline, subtitles=None, *, invalidate_completion=None):
+    """Replace prepared outputs after validation, with cache invalidated first."""
+    files = (video, timeline) if subtitles is None else (video, timeline, subtitles)
+    for staged, _ in files:
+        if staged.is_symlink() or not staged.is_file() or staged.stat().st_size == 0:
+            raise ValueError(f"Tệp bàn giao không hợp lệ: {staged.name}.")
+
+    plan = json.loads(timeline[0].read_text("utf-8"))
+    if not isinstance(plan, dict) or plan.get("schema_version") != VERSION or plan.get("trang_thai") != "da_xac_nhan":
+        raise ValueError("Timeline bàn giao chưa được xác nhận.")
+    try:
+        verify(plan, plan["khung_da_xac_nhan"], plan["hinh_giay"], plan["tieng_giay"])
+    except (KeyError, TypeError, ZeroDivisionError) as exc:
+        raise ValueError("Timeline bàn giao thiếu số đo hợp lệ.") from exc
+
+    if subtitles is not None:
+        validate_subtitle_marks(json.loads(subtitles[0].read_text("utf-8")), plan)
+
+    try:
+        if invalidate_completion is not None:
+            invalidate_completion()
+        for staged, final in files:
+            os.replace(staged, final)
+    except OSError as exc:
+        raise ValueError(f"Bàn giao tệp chưa hoàn tất: {exc}") from exc
 
 
 def verify(plan, frames, video_seconds, audio_seconds):
@@ -17,7 +70,8 @@ def verify(plan, frames, video_seconds, audio_seconds):
     expected = float(expected_frames / rate)
     tolerance = max(0.05, float(1 / rate))
     measurements = (video_seconds, audio_seconds)
-    if (frames != expected_frames or not all(math.isfinite(value) for value in measurements)
+    if (type(frames) is not int or expected_frames <= 0 or frames != expected_frames
+            or not all(math.isfinite(value) and value > 0 for value in measurements)
             or max(abs(video_seconds - audio_seconds), *(abs(value - expected) for value in measurements)) > tolerance):
         raise ValueError(
             f"Timeline chưa xác nhận: khung thực tế/dự kiến={frames}/{expected_frames}; "

@@ -1,9 +1,10 @@
 """Frame-based timeline for the confirmed cut."""
 from fractions import Fraction
+import math
 
 
 VERSION = 2
-ALGORITHM_VERSION = 3
+ALGORITHM_VERSION = 4
 
 
 def plan(segments, rate, overlaps, fallback=None):
@@ -119,3 +120,22 @@ def remap_words(transcript, confirmed):
             result.append({"s": words[0]["s"], "e": max(word["e"] for word in words),
                            "text": " ".join(word["w"] for word in words), "words": words})
     return sorted(result, key=lambda line: line["s"])
+
+
+def validate_subtitle_marks(cues, confirmed):
+    """Validate the remapped word intervals before publishing a cut."""
+    duration_ms = frame_time(confirmed["tong_khung"], Fraction(*confirmed["fps"]), 1000)
+    if not isinstance(cues, list):
+        raise ValueError("Tệp mốc phụ đề phải chứa danh sách đoạn.")
+    for cue in cues:
+        if not isinstance(cue, dict) or not isinstance(cue.get("words"), list):
+            raise ValueError("Tệp mốc phụ đề không hợp lệ.")
+        for item in [cue, *cue["words"]]:
+            if not isinstance(item, dict):
+                raise ValueError("Mục phụ đề không hợp lệ.")
+            start, end = item.get("s"), item.get("e")
+            if (
+                not all(type(value) in (int, float) and math.isfinite(value) for value in (start, end))
+                or not 0 <= start < end <= duration_ms / 1000
+            ):
+                raise ValueError("Mốc phụ đề nằm ngoài timeline đã xác nhận.")

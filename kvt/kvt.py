@@ -437,11 +437,12 @@ def cmd_cat_lang(a: argparse.Namespace) -> dict:
             render(joins, destination, confirmed)
         except KvtError as exc:
             stderr = getattr(exc, "stderr", str(exc))
-            if not (has_video and joins and chuyen_canh.is_xfade_error(stderr)):
+            reason = chuyen_canh.match_xfade_error_line(stderr) if has_video and joins else None
+            if reason is None:
                 raise
             joins = []
             if exact:
-                confirmed = timeline.plan(segs, rate, [0] * (len(segs) - 1), str(exc))
+                confirmed = timeline.plan(segs, rate, [0] * (len(segs) - 1), reason)
             render(joins, destination, confirmed)
             warning = "Chuyển cảnh mờ lỗi, đã thử lại bằng nối thẳng."
             log(warning)
@@ -470,15 +471,18 @@ def cmd_cat_lang(a: argparse.Namespace) -> dict:
             timeline_path = output.with_suffix(".timeline.json")
             prepared_timeline = Path(temp) / timeline_path.name
             prepared_timeline.write_text(json.dumps(confirmed, ensure_ascii=False, indent=2), "utf-8")
+            subtitles = None
             if words is not None:
                 wpath = output.with_suffix(".remap.words.json")
                 prepared_words = Path(temp) / wpath.name
                 prepared_words.write_text(json.dumps(timeline.remap_words(words, confirmed), ensure_ascii=False, indent=1),
                                           "utf-8")
-                os.replace(prepared_words, wpath)
+                subtitles = (prepared_words, wpath)
                 report["tu_json"] = str(wpath)
-            os.replace(candidate, output)
-            os.replace(prepared_timeline, timeline_path)
+            chuyen_canh.publish_render(
+                (Path(candidate), output), (prepared_timeline, timeline_path), subtitles,
+                invalidate_completion=getattr(a, "invalidate_completion", None),
+            )
             report["timeline_json"] = str(timeline_path)
     else:
         render_with_fallback(a.output)
@@ -1836,18 +1840,26 @@ def cmd_dung(a: argparse.Namespace) -> dict:
     state_f = work / "trang-thai.json"
     state = json.loads(state_f.read_text("utf-8")) if state_f.is_file() else {}
 
-    def stage(name: str, outs: list[str], key_parts: list, fn):
+    def invalidate_stage(name):
+        if name in state:
+            del state[name]
+            pipeline.save_state(state_f, state)
+
+    def stage(name: str, outs: list[str], key_parts: list, fn, *, defer_invalidation=False):
         key = pipeline.fingerprint(key_parts)
         st = state.get(name)
-        if st and st.get("khoa") == key and all(Path(o).is_file() for o in outs):
+        if st and st.get("khoa") == key and all(Path(o).is_file() for o in set(outs + st.get("ra", []))):
             log(f"[{name}] đã xong từ lượt trước – bỏ qua")
             return st.get("ket_qua")
         check_deadline(name)
-        if st:
-            del state[name]
-            pipeline.save_state(state_f, state)
+        if not defer_invalidation:
+            invalidate_stage(name)
         log(f"[{name}] bắt đầu")
         res = fn()
+        if defer_invalidation and res.get("tu_json") and res["tu_json"] not in outs:
+            outs = [*outs, res["tu_json"]]
+        if defer_invalidation and not all(Path(output).is_file() for output in outs):
+            raise KvtError(f"Công đoạn {name} chưa tạo đủ tệp đầu ra.")
         state[name] = {"khoa": key, "ra": outs, "ket_qua": res if isinstance(res, (dict, str, list, type(None))) else None}
         pipeline.save_state(state_f, state)
         return res
@@ -1871,7 +1883,9 @@ def cmd_dung(a: argparse.Namespace) -> dict:
                 outputs.append(str(Path(out).with_suffix(".remap.words.json")))
             keys.extend([source_words, run([need("ffmpeg"), "-version"]).stdout.splitlines()[0]])
         return stage(name, outputs, keys, lambda: cmd_cat_lang(argparse.Namespace(
-            input=src, output=out, timeline=confirmed_cut, transcript=source_words, **cut_args))) or {}
+            input=src, output=out, timeline=confirmed_cut, transcript=source_words,
+            invalidate_completion=lambda: invalidate_stage(name), **cut_args)),
+            defer_invalidation=confirmed_cut) or {}
 
     words_json = None
     cut_report = {}
