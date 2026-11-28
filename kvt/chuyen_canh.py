@@ -78,10 +78,11 @@ def verify(plan, frames, video_seconds, audio_seconds):
             f"hình={video_seconds:.6f}s, tiếng={audio_seconds:.6f}s, dự kiến={expected:.6f}s, "
             f"ngưỡng lệch thời lượng={tolerance:.6f}s."
         )
-    return {**plan, "trang_thai": "da_xac_nhan", "khung_du_kien": expected_frames,
+    measurements = {"khung_du_kien": expected_frames,
             "khung_da_xac_nhan": frames, "so_khung_da_doc": frames,
             "hinh_giay": video_seconds, "tieng_giay": audio_seconds,
             "chenh_hinh_tieng_giay": abs(video_seconds - audio_seconds)}
+    return {**plan, **measurements, "so_do": measurements, "trang_thai": "da_xac_nhan"}
 
 
 def segment_filters(index, entry, rate, fade_edges):

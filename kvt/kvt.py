@@ -365,6 +365,7 @@ def cmd_cat_lang(a: argparse.Namespace) -> dict:
     exact = has_video and getattr(a, "timeline", Path(a.output).suffix.lower() in {".mp4", ".mov"})
     if exact:
 
+        source_timebase = Fraction(stream(info, "video")["time_base"])
         rate = Fraction(fps).limit_denominator(100000)
         if getattr(a, "transcript", None):
             words = json.loads(Path(a.transcript).read_text("utf-8"))
@@ -425,13 +426,13 @@ def cmd_cat_lang(a: argparse.Namespace) -> dict:
         requested_fade = bool(joins)
         if exact:
             overlap_frames = [round(d * rate) for d in joins] if joins else [0] * (len(segs) - 1)
-            confirmed = timeline.plan(segs, rate, overlap_frames)
+            confirmed = timeline.plan(segs, rate, overlap_frames, source_timebase=source_timebase)
             padded_overlaps = [0, *overlap_frames, 0]
             if any(padded_overlaps[i] + padded_overlaps[i + 1] >= item["so_khung_chuan"]
                    for i, item in enumerate(confirmed["doan"])) and joins:
                 reason = "Đoạn quá ngắn để chồng hình, dùng nối thẳng."
                 joins = []
-                confirmed = timeline.plan(segs, rate, [0] * (len(segs) - 1), reason)
+                confirmed = timeline.plan(segs, rate, [0] * (len(segs) - 1), reason, source_timebase=source_timebase)
                 report["canh_bao"] = [reason]
         try:
             render(joins, destination, confirmed)
@@ -442,7 +443,7 @@ def cmd_cat_lang(a: argparse.Namespace) -> dict:
                 raise
             joins = []
             if exact:
-                confirmed = timeline.plan(segs, rate, [0] * (len(segs) - 1), reason)
+                confirmed = timeline.plan(segs, rate, [0] * (len(segs) - 1), reason, source_timebase=source_timebase)
             render(joins, destination, confirmed)
             warning = "Chuyển cảnh mờ lỗi, đã thử lại bằng nối thẳng."
             log(warning)
@@ -876,7 +877,7 @@ def loudnorm_measure(src: str, chain: str, target: float, tp: float, lra: float)
 
 def build_audio(voice_src: str, out_wav: str, music: str | None, music_db: float, duck: bool,
                 target: float = -14.0, tp: float = -1.5, lra: float = 11.0, clean: bool = True,
-                duration: float | None = None) -> dict:
+                duration: float | None = None, sfx=()) -> dict:
     """Giọng (làm sạch) + nhạc nền (lặp, mờ dần, tự hạ khi nói) → chuẩn hoá 2 lượt → WAV 48 kHz."""
     vinfo = probe(voice_src)
     dur = duration or duration_of(vinfo)
@@ -903,6 +904,13 @@ def build_audio(voice_src: str, out_wav: str, music: str | None, music_db: float
         stage_src, chain = tmp, "anull"
     else:
         stage_src, chain = voice_src, f"aresample=48000,{voice}"
+    if sfx:
+        import am_thanh
+        effects_mix = out_wav + ".sfx.wav"
+        am_thanh.mix_effects(run, ffmpeg_base, stage_src, chain, sfx, dur, effects_mix)
+        if music:
+            os.unlink(stage_src)
+        stage_src, chain = effects_mix, "anull"
     meas = loudnorm_measure(stage_src, chain, target, tp, lra)
     try:
         silent = float(meas["input_i"]) < -70
@@ -912,7 +920,7 @@ def build_audio(voice_src: str, out_wav: str, music: str | None, music_db: float
         log("Âm thanh gần như im lặng – bỏ qua chuẩn hoá âm lượng.")
         run(ffmpeg_base() + ["-i", stage_src, "-vn", "-af", f"{chain},aresample=48000",
                              "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2", out_wav])
-        if music:
+        if music or sfx:
             os.unlink(stage_src)
         return {"do_vao_LUFS": meas["input_i"], "muc_tieu_LUFS": target, "im_lang": True}
     ln = (f"loudnorm=I={target}:TP={tp}:LRA={lra}:measured_I={meas['input_i']}:measured_TP={meas['input_tp']}:"
@@ -920,7 +928,7 @@ def build_audio(voice_src: str, out_wav: str, music: str | None, music_db: float
           "linear=true")
     run(ffmpeg_base() + ["-i", stage_src, "-vn", "-af", f"{chain},{ln},aresample=48000",
                          "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2", out_wav])
-    if music:
+    if music or sfx:
         os.unlink(stage_src)
     return {"do_vao_LUFS": meas["input_i"], "muc_tieu_LUFS": target}
 
@@ -1348,7 +1356,7 @@ def cmd_xuat(a: argparse.Namespace) -> dict:
         if stream(info, "audio"):
             wav = str(tmp_dir / "mix.wav")
             build_audio(a.input, wav, a.nhac, a.muc_nhac, not a.khong_ha_nhac, a.lufs,
-                        clean=not a.khong_lam_sach, duration=dur)
+                        clean=not a.khong_lam_sach, duration=dur, tp=getattr(a, "true_peak", -1.5), sfx=getattr(a, "sfx", ()))
             inputs += ["-i", wav]
             audio_map = ["-map", f"{idx}:a", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
         body = tmp_dir / "body.mp4"
@@ -1364,7 +1372,7 @@ def cmd_xuat(a: argparse.Namespace) -> dict:
             os.unlink(script)
         if a.intro or a.outro:
             join_clips([p for p in (a.intro, str(body), a.outro) if p], out, fps, enc,
-                       xf=float(getattr(a, "chuyen_canh", 0.4) or 0.4))
+                       xf=float(getattr(a, "chuyen_canh", 0.4)))
     shutil.rmtree(tmp_dir, ignore_errors=True)
     out.with_suffix(".bo-cuc.json").write_text(json.dumps(layout_log, ensure_ascii=False, indent=1), "utf-8")
     bad = [m for m in layout_log["muc"] if not m.get("khong_che", True)]
@@ -1423,7 +1431,7 @@ def render_chunked(a, info, inputs: list[str], graph: list[str], last: str, enc:
     wav = pdir / "am-thanh.wav"
     if not wav.is_file() and stream(info, "audio"):
         build_audio(a.input, str(wav) + ".tmp.wav", a.nhac, a.muc_nhac, not a.khong_ha_nhac, a.lufs,
-                    clean=not a.khong_lam_sach, duration=dur)
+                    clean=not a.khong_lam_sach, duration=dur, tp=getattr(a, "true_peak", -1.5), sfx=getattr(a, "sfx", ()))
         os.replace(str(wav) + ".tmp.wav", wav)
     vlist, alist = [], []
     for key, clip in (("intro", a.intro), ("outro", a.outro)):
@@ -1467,30 +1475,75 @@ def render_chunked(a, info, inputs: list[str], graph: list[str], last: str, enc:
 
 
 def join_clips(clips: list[str], out: Path, fps: float, enc: list[str], xf: float = 0.4) -> None:
-    """Nối các đoạn (intro / thân / outro / cảnh): đưa về cùng chuẩn rồi chuyển cảnh mờ chồng xf giây."""
-    inputs, parts = [], []
-    durs = []
-    for i, c in enumerate(clips):
-        ci = probe(c)
-        durs.append(duration_of(ci))
-        inputs += ["-i", c]
-        parts.append(f"[{i}:v]scale={OUT_W}:{OUT_H}:force_original_aspect_ratio=decrease:flags=lanczos,"
-                     f"pad={OUT_W}:{OUT_H}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps:.6f},format=yuv420p,"
-                     f"settb=AVTB[v{i}]")
-        if stream(ci, "audio"):
-            parts.append(f"[{i}:a]aresample=48000,aformat=channel_layouts=stereo,apad,atrim=end={durs[-1]:.3f}[a{i}]")
-        else:
-            parts.append(f"anullsrc=r=48000:cl=stereo,atrim=end={durs[-1]:.3f}[a{i}]")
-    vlast, alast, offset = "v0", "a0", durs[0]
-    for i in range(1, len(clips)):
-        d = max(1.0 / fps, min(xf, durs[i - 1] / 3, durs[i] / 3))
-        offset -= d
-        parts.append(f"[{vlast}][v{i}]xfade=transition=fade:duration={d:.4f}:offset={offset:.4f}[vx{i}]")
-        parts.append(f"[{alast}][a{i}]acrossfade=d={d:.4f}[ax{i}]")
-        vlast, alast = f"vx{i}", f"ax{i}"
-        offset += durs[i]
-    run(ffmpeg_base() + inputs + ["-filter_complex", ";".join(parts), "-map", f"[{vlast}]", "-map", f"[{alast}]"]
-        + enc + ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(out)])
+    """Normalize mixed sources and retry failed fades with straight joins."""
+    import chuyen_canh
+    from timeline import frame_time
+
+    if not clips:
+        raise KvtError("Chưa có video để ghép.")
+    rate = Fraction(fps).limit_denominator(100000)
+    sources = [probe(clip) for clip in clips]
+    counts = []
+    for info in sources:
+        video = stream(info, "video")
+        if not video:
+            raise KvtError("Mỗi đoạn ghép phải có hình.")
+        counts.append(max(1, round(float(video.get("duration") or duration_of(info)) * rate)))
+    inputs = [arg for clip in clips for arg in ("-i", clip)]
+
+    def render(fades, output):
+        parts = []
+        if fades and 0 in fades:
+            fades = []
+        first = 0
+        for i, frames in enumerate(counts):
+            last = first + frames
+            samples = frame_time(last, rate, 48000) - frame_time(first, rate, 48000)
+            parts.append(
+                f"[{i}:v]setpts=PTS-STARTPTS,scale="
+                f"w='max(2,trunc(min({OUT_W},{OUT_H}*dar)/2)*2)':"
+                f"h='max(2,trunc(min({OUT_H},{OUT_W}/dar)/2)*2)',"
+                f"pad={OUT_W}:{OUT_H}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+                f"fps={rate}:start_time=0,format=yuv420p,tpad=stop_mode=clone:stop={frames},"
+                f"trim=end_frame={frames}[v{i}]"
+            )
+            audio = (f"[{i}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad"
+                     if stream(sources[i], "audio") else "anullsrc=r=48000:cl=stereo")
+            parts.append(f"{audio},atrim=end_sample={samples}[a{i}]")
+            first = last - fades[i] if fades and i < len(fades) else last
+        v, a = "v0", "a0"
+        if fades:
+            end = counts[0]
+            for i, overlap in enumerate(fades, 1):
+                start = end - overlap
+                samples = frame_time(end, rate, 48000) - frame_time(start, rate, 48000)
+                parts.append(f"[{v}][v{i}]xfade=transition=fade:duration={float(overlap/rate):.6f}:"
+                             f"offset={float(start/rate):.6f}[vx{i}]")
+                parts.append(f"[{a}][a{i}]acrossfade=ns={samples}[ax{i}]")
+                end = start + counts[i]
+                v, a = f"vx{i}", f"ax{i}"
+        elif len(clips) > 1:
+            labels = "".join(f"[v{i}][a{i}]" for i in range(len(clips)))
+            parts.append(f"{labels}concat=n={len(clips)}:v=1:a=1[vout][aout]")
+            v, a = "vout", "aout"
+        run(ffmpeg_base() + inputs + ["-filter_complex", ";".join(parts), "-map", f"[{v}]", "-map", f"[{a}]"]
+            + enc + ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", str(output)])
+
+    fades = [min(max(1, int(xf * rate)), left // 3, right // 3)
+             for left, right in zip(counts, counts[1:])] if xf > 0 else []
+    if 0 in fades:
+        fades = []
+    with tempfile.TemporaryDirectory(dir=out.parent) as temporary:
+        candidate = Path(temporary) / out.name
+        try:
+            render(fades, candidate)
+        except KvtError as exc:
+            reason = chuyen_canh.match_xfade_error_line(getattr(exc, "stderr", str(exc)))
+            if not fades or reason is None:
+                raise
+            log(f"Chuyển cảnh ghép nguồn lỗi, thử nối thẳng: {reason}")
+            render([], candidate)
+        os.replace(candidate, out)
 
 
 # ---------------------------------------------------------------- 6. kiểm tra
@@ -2008,7 +2061,21 @@ def cmd_dung(a: argparse.Namespace) -> dict:
         lufs=cfg.get("lufs", -14), khong_lam_sach=not cfg.get("lam_sach_giong", True), intro=clip("intro"),
         outro=clip("outro"), chuyen_canh=cfg.get("chuyen_canh", 0.4), crf=x.get("crf", 18),
         preset=x.get("preset", "slow"), chia_doan=x.get("chia_doan", 0))
-    if not confirmed_cut:
+    picture_qc = cfg.get("kiem_tra_hinh")
+    mix = cfg.get("phoi_am")
+    if mix:
+        if xa.chia_doan and mix.get("sfx"):
+            raise KvtError("Phối SFX hiện yêu cầu tắt chia_doan.")
+        xa.nhac = path(mix.get("nhac", cfg.get("nhac")))
+        xa.muc_nhac = float(mix.get("nhac_db", xa.muc_nhac))
+        xa.khong_ha_nhac = not mix.get("ducking", not xa.khong_ha_nhac)
+        xa.khong_lam_sach = not mix.get("lam_sach_giong", not xa.khong_lam_sach)
+        xa.lufs = float(mix.get("lufs", xa.lufs))
+        xa.true_peak = float(mix.get("true_peak_dbtp", -1.5))
+        if not -9 <= xa.true_peak <= -0.5:
+            raise KvtError("true_peak_dbtp phải trong khoảng −9 đến −0,5.")
+        xa.sfx = [{**effect, "tep": path(effect.get("tep"))} for effect in mix.get("sfx", [])]
+    if not confirmed_cut and not picture_qc and not cfg.get("phoi_am"):
         return stage("xuat", [out_final], [vars(xa)], lambda: cmd_xuat(xa))
 
     import am_thanh
@@ -2024,16 +2091,26 @@ def cmd_dung(a: argparse.Namespace) -> dict:
             candidate = Path(temporary) / target.name
             quality = cmd_xuat(argparse.Namespace(**{**vars(xa), "output": str(candidate)}))
             delivery_warnings = list(warnings)
-            if am_thanh.needs_correction(quality, xa.lufs):
+            ceiling = getattr(xa, "true_peak", -0.5)
+            peak = quality.get("dinh_dB")
+            if am_thanh.needs_correction(quality, xa.lufs) or (peak is not None and peak > ceiling):
                 corrected = Path(temporary) / "da-hieu-chinh" / candidate.name
                 corrected.parent.mkdir()
                 video = stream(probe(candidate), "video")
                 am_thanh.correct_delivery(run, ffmpeg_base, candidate, corrected, xa.lufs,
-                                          float(video["duration"]))
+                                          float(video["duration"]), max(-9, min(-1.5, ceiling - 0.5)))
                 os.replace(corrected, candidate)
                 quality = cmd_kiem_tra(argparse.Namespace(input=str(candidate), lufs=xa.lufs))
                 delivery_warnings.append("Đã hiệu chỉnh âm lượng một lượt và đo lại sau mã hóa.")
+            if mix and quality.get("dinh_dB") is not None and quality["dinh_dB"] > ceiling:
+                quality["dat"] = False
+                quality["van_de"].append(f"True peak sau mã hóa vượt {ceiling:g} dBTP.")
             chat_luong.decode_video(run, ffmpeg_base, candidate)
+            if picture_qc:
+                quality["canh_bao_hinh"] = chat_luong.detect_picture(
+                    run, ffmpeg_base, candidate,
+                    {**picture_qc, "thoi_luong": duration_of(probe(candidate))},
+                )
             quality.update(tep=str(target), timeline_json=cut_report.get("timeline_json"),
                            canh_bao_dung=delivery_warnings,
                            kich_ban=loi_goc, phu_de_ghep=bool(sub))
@@ -2050,7 +2127,7 @@ def cmd_dung(a: argparse.Namespace) -> dict:
         return quality
 
     return stage("xuat", [out_final, str(report_path)],
-                 [vars(xa), src, sub, xa.nhac, xa.intro, xa.outro, loi_goc, cut_report.get("timeline_json"), 3], export)
+                 [vars(xa), src, sub, xa.nhac, xa.intro, xa.outro, loi_goc, cut_report.get("timeline_json"), picture_qc, *(effect["tep"] for effect in getattr(xa, "sfx", ())), 4], export)
 
 
 # ---------------------------------------------------------------- CLI

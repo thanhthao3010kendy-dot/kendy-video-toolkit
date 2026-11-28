@@ -85,3 +85,36 @@ Bộ ánh xạ trả `moc_ra_khung`, `moc_ra_ms`, `moc_ra_mau` từ cùng mốc 
 mẫu âm thanh ở 48 kHz. Trong vùng chồng, phụ đề chuyển quyền hiển thị ở khung giữa.
 Phụ đề của `cat-lang` đã dùng bộ ánh xạ. Các mô-đun dựng Remotion và trộn SFX sẽ lấy dữ liệu này
 khi được tích hợp ở đợt sau.
+
+## Đợt 2 – ghép nguồn, kiểm tra hình và phối âm
+
+`join_clips` ghép nhiều nguồn về khung dọc, SAR 1:1 và cùng FPS. Nguồn thiếu
+tiếng được đệm im lặng. Thời lượng ghép bám số khung và số mẫu âm thanh.
+Khi FFmpeg báo lỗi xfade đủ điều kiện, ghép lại toàn lượt bằng nối thẳng.
+
+Các mục JSON tùy chọn của `dung`:
+
+```json
+{
+  "kiem_tra_hinh": {
+    "den_giay": 0.4,
+    "dung_giay": 1.5,
+    "chu_dich": [{"loai": "khung_den", "bat_dau": 0, "ket_thuc": 0.6}]
+  },
+  "phoi_am": {
+    "nhac": "nhac.wav",
+    "nhac_db": -20,
+    "ducking": true,
+    "lam_sach_giong": true,
+    "sfx": [{"tep": "dat-bai.wav", "bat_dau": 3.2, "db": -12}],
+    "lufs": -14,
+    "true_peak_dbtp": -1.5
+  }
+}
+```
+
+Mốc SFX tính theo phần thân đã cắt, trước khi ghép intro/outro. SFX hiện dùng
+luồng xuất một lượt. Mốc loại trừ kiểm tra hình tính theo MP4 cuối. Công cụ
+chỉ trừ đúng phần giao cùng loại, phần vượt cửa sổ vẫn được dò theo ngưỡng.
+Giọng điều khiển ducking nhạc. SFX được trộn trước loudness, rồi đo lại
+LUFS và true peak trên MP4 đã mã hóa.

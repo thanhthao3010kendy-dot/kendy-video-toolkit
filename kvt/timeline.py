@@ -4,10 +4,10 @@ import math
 
 
 VERSION = 2
-ALGORITHM_VERSION = 4
+ALGORITHM_VERSION = 5
 
 
-def plan(segments, rate, overlaps, fallback=None):
+def plan(segments, rate, overlaps, fallback=None, *, source_timebase=None):
     cursor = 0
     entries, joins = [], []
     for index, segment in enumerate(segments):
@@ -27,6 +27,9 @@ def plan(segments, rate, overlaps, fallback=None):
             "ra_khung": [cursor, cursor + frames],
         })
         cursor += frames
+    if source_timebase is not None:
+        for entry in entries:
+            entry["timebase_nguon"] = [source_timebase.numerator, source_timebase.denominator]
     return {
         "schema_version": VERSION,
         "trang_thai": "du_kien",
@@ -35,6 +38,9 @@ def plan(segments, rate, overlaps, fallback=None):
         "doan": entries,
         "diem_noi": joins,
         "tong_khung": cursor,
+        "khung_du_kien": cursor,
+        "khung_da_xac_nhan": None,
+        "so_do": {"khung_du_kien": cursor, "khung_da_xac_nhan": None},
         "ly_do_fallback": fallback,
     }
 
